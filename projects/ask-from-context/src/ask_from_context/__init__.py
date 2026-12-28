@@ -1,4 +1,8 @@
+import logging
+
 import anthropic
+
+logger = logging.getLogger(__name__)
 
 client = anthropic.Anthropic(timeout=30.0, max_retries=2)
 
@@ -7,8 +11,21 @@ class AskError(RuntimeError):
     """Raised when a question cannot be answered; message is safe to show callers."""
 
 
-def ask(question: str, context: str) -> str:
-    """Answer `question` using only `context`. Return plain text."""
+def _log_status_error(error: anthropic.APIStatusError) -> None:
+    # request_id is what Anthropic support needs to trace a failed call.
+    logger.warning(
+        "Anthropic API error: %s status=%s request_id=%s",
+        type(error).__name__,
+        error.status_code,
+        error.request_id,
+    )
+
+
+def ask(question: str, context: str, max_tokens: int = 1024) -> str:
+    """Answer `question` using only `context`. Return plain text.
+
+    `max_tokens` caps the answer length; raise it if a response is reported as truncated.
+    """
 
     # TODO 1: Validate inputs
     if not question or not question.strip():
@@ -17,11 +34,15 @@ def ask(question: str, context: str) -> str:
     if not context or not context.strip():
         raise AskError("Context cannot be empty.")
 
+    # bool is an int subclass, so reject it explicitly or True would silently mean 1 token.
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+        raise AskError("max_tokens must be a positive integer.")
+
     try:
         # TODO 2: Call Anthropic API
         response = client.messages.create(
             model="claude-sonnet-5-5",  # Verify model ID is available to your account
-            max_tokens=1024,
+            max_tokens=max_tokens,
             system=(
                 "You are a helpful assistant. Answer the user's question "
                 "using ONLY the information provided in the context. "
@@ -41,19 +62,25 @@ def ask(question: str, context: str) -> str:
         )
 
     # TODO 3: Handle API errors
+    # Log only error metadata, never question/context (may hold customer data) or exc_info
+    # (SDK messages can embed response bodies).
     except anthropic.APIConnectionError as e:
+        # No HTTP response exists here, so there is no status code or request id to log.
+        logger.warning("Anthropic API connection failed: %s", type(e).__name__)
         raise AskError("Unable to connect to the AI service. Please try again.") from e
 
     except anthropic.RateLimitError as e:
+        _log_status_error(e)
         raise AskError("AI service is temporarily busy. Please try again later.") from e
 
     except anthropic.APIStatusError as e:
+        _log_status_error(e)
         raise AskError("AI service returned an error. Please try again later.") from e
 
     # TODO 4: Validate and extract response
     if response.stop_reason == "max_tokens":
         raise AskError(
-            "The response was truncated. Please try again with a shorter question or more tokens."
+            "The response was truncated. Please try again with a larger max_tokens."
         )
 
     text_blocks = [

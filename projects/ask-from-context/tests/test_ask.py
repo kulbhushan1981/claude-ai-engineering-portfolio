@@ -1,5 +1,6 @@
 """Tests for ask(). No real API calls: the module-level client is replaced by a fake."""
 
+import logging
 from types import SimpleNamespace
 
 import anthropic
@@ -46,10 +47,11 @@ def fake_client(monkeypatch):
     return install
 
 
-def status_error(cls, code):
+def status_error(cls, code, headers=None, message="boom"):
     # Intent: SDK status errors need a real httpx response object to be constructed.
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-    return cls("boom", response=httpx.Response(code, request=request), body=None)
+    response = httpx.Response(code, request=request, headers=headers)
+    return cls(message, response=response, body=None)
 
 
 # ---- worked example (provided) ------------------------------------------
@@ -93,7 +95,7 @@ def test_truncated_response_raises(fake_client):
     # Intent: a cut-off answer can be silently wrong, so it must fail loudly rather than be returned.
     fake_client(response=make_response(text="The refund win", stop_reason="max_tokens"))
 
-    with pytest.raises(AskError, match="truncated"):
+    with pytest.raises(AskError, match="max_tokens"):
         ask("How long is the refund window?", "Refunds are accepted within 30 days.")
 
 
@@ -184,3 +186,98 @@ def test_first_of_multiple_text_blocks_is_returned(fake_client):
     fake_client(response=response)
 
     assert ask("How long is the refund window?", "Refunds are accepted within 30 days.") == "first answer"
+
+
+def test_max_tokens_parameter_is_passed_to_api(fake_client):
+    # Intent: callers control answer length, so the truncation message is actionable.
+    fake = fake_client(response=make_response())
+
+    ask("How long is the refund window?", "Refunds are accepted within 30 days.", max_tokens=50)
+
+    assert fake.messages.calls[0]["max_tokens"] == 50
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_non_positive_max_tokens_raises(fake_client, bad):
+    # Intent: reject locally; otherwise the API's 400 surfaces as a misleading "service error".
+    fake = fake_client(response=make_response())
+
+    with pytest.raises(AskError):
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.", max_tokens=bad)
+
+    # Prove the API was never called.
+    assert fake.messages.calls == []
+
+
+@pytest.mark.parametrize("bad", [True, 1.5, "50"])
+def test_non_integer_max_tokens_raises(fake_client, bad):
+    # Intent: bool is an int subclass, so max_tokens=True would silently send 1 without an explicit check.
+    fake = fake_client(response=make_response())
+
+    with pytest.raises(AskError):
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.", max_tokens=bad)
+
+    assert fake.messages.calls == []
+
+
+# ---- logging: operators get details, callers get a generic message ----------
+
+SECRET_QUESTION = "What is the SSN of customer 123-45-6789?"
+# 4111111111111111 is a well-known test card number, not a real one.
+SECRET_CONTEXT = "Customer Jane Roe, card 4111111111111111, owes $50."
+
+
+@pytest.mark.parametrize(
+    ("error_cls", "code"),
+    [(anthropic.RateLimitError, 429), (anthropic.InternalServerError, 500)],
+)
+def test_status_errors_log_status_code_and_request_id(fake_client, caplog, error_cls, code):
+    # Intent: callers see a generic message, so the log must carry what is needed to debug with support.
+    fake_client(error=status_error(error_cls, code, headers={"request-id": "req_abc123"}))
+
+    with caplog.at_level(logging.WARNING, logger="ask_from_context"), pytest.raises(AskError):
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.")
+
+    assert str(code) in caplog.text
+    assert "req_abc123" in caplog.text
+
+
+def test_connection_error_logs_exception_type(fake_client, caplog):
+    # Intent: no HTTP response exists, so there is no status or request id; the type is the useful signal.
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    fake_client(error=anthropic.APIConnectionError(request=request))
+
+    with caplog.at_level(logging.WARNING, logger="ask_from_context"), pytest.raises(AskError):
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.")
+
+    assert "APIConnectionError" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda: status_error(
+            anthropic.RateLimitError, 429, headers={"request-id": "req_abc123"}, message=SECRET_CONTEXT
+        ),
+        lambda: status_error(anthropic.InternalServerError, 500, message=SECRET_CONTEXT),
+        lambda: anthropic.APIConnectionError(
+            message=SECRET_CONTEXT,
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+        ),
+    ],
+    ids=["rate_limit", "server_error", "connection"],
+)
+def test_logs_never_contain_question_or_context(fake_client, caplog, make_error):
+    # Intent: question and context may hold customer data, so they must never reach the logs.
+    # The fake errors carry SECRET_CONTEXT in their message, like a real SDK error echoing a body.
+    fake_client(error=make_error())
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(AskError):
+        ask(SECRET_QUESTION, SECRET_CONTEXT)
+
+    assert caplog.records  # guards against passing vacuously when nothing is logged
+    # A traceback would print the exception message, so exc_info must stay off.
+    assert all(r.exc_info is None for r in caplog.records)
+    assert SECRET_QUESTION not in caplog.text
+    assert SECRET_CONTEXT not in caplog.text
+    assert "4111111111111111" not in caplog.text

@@ -2,11 +2,11 @@
 
 from types import SimpleNamespace
 
-import anthropic  # noqa: F401  (used by the rate-limit test you will write)
+import anthropic
 import pytest
 
 import ask_from_context as mod
-from ask_from_context import AskError, ask  # noqa: F401  (AskError used by your tests)
+from ask_from_context import AskError, ask
 
 # Intent: the SDK's HTTP library changed names across versions (httpx, then httpx2),
 # so import whichever is installed instead of pinning a transitive dependency.
@@ -67,26 +67,120 @@ def test_normal_answer_is_returned_stripped(fake_client):
 
 # ---- YOUR TURN: replace each skip with a real test ------------------------
 
-@pytest.mark.skip(reason="TODO: empty or whitespace-only question raises AskError")
-def test_empty_question_raises():
-    ...
+def test_empty_question_raises(fake_client):
+    # Intent: reject bad input before any API call, so no money is spent on it.
+    fake = fake_client(response=make_response())
+
+    with pytest.raises(AskError):
+        ask("   ", "Refunds are accepted within 30 days.")
+
+    # Prove the API was never called.
+    assert fake.messages.calls == []
 
 
-@pytest.mark.skip(reason="TODO: empty or whitespace-only context raises AskError")
-def test_empty_context_raises():
-    ...
+def test_empty_context_raises(fake_client):
+    # Intent: reject bad input before any API call, so no money is spent on it.
+    fake = fake_client(response=make_response())
+
+    with pytest.raises(AskError):
+        ask("How long is the refund window?", "   ")
+
+    # Prove the API was never called.
+    assert fake.messages.calls == []
 
 
-@pytest.mark.skip(reason="TODO: stop_reason 'max_tokens' raises AskError")
-def test_truncated_response_raises():
-    ...
+def test_truncated_response_raises(fake_client):
+    # Intent: a cut-off answer can be silently wrong, so it must fail loudly rather than be returned.
+    fake_client(response=make_response(text="The refund win", stop_reason="max_tokens"))
+
+    with pytest.raises(AskError, match="truncated"):
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.")
 
 
-@pytest.mark.skip(reason="TODO: response with no text block raises AskError")
-def test_no_text_block_raises():
-    ...
+def test_no_text_block_raises(fake_client):
+    # Intent: a response with only non-text blocks (e.g. tool_use) has nothing to return.
+    fake_client(response=make_response(block_type="tool_use"))
+
+    with pytest.raises(AskError, match="empty or invalid"):
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.")
 
 
-@pytest.mark.skip(reason="TODO: RateLimitError becomes AskError (use status_error(anthropic.RateLimitError, 429))")
-def test_rate_limit_becomes_ask_error():
-    ...
+def test_rate_limit_becomes_ask_error(fake_client):
+    # Intent: callers only handle AskError; SDK exceptions must not leak, and the cause stays chained.
+    original = status_error(anthropic.RateLimitError, 429)
+    fake_client(error=original)
+
+    with pytest.raises(AskError, match="busy") as exc_info:
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.")
+
+    assert exc_info.value.__cause__ is original
+
+
+# ---- extra coverage: one test per except branch, block selection, request shape ----
+
+def test_connection_error_becomes_ask_error(fake_client):
+    # Intent: each except branch gets its own test, so a broken branch can't hide behind another.
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    original = anthropic.APIConnectionError(request=request)
+    fake_client(error=original)
+
+    with pytest.raises(AskError, match="connect") as exc_info:
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.")
+
+    assert exc_info.value.__cause__ is original
+
+
+def test_generic_status_error_becomes_ask_error(fake_client):
+    # Intent: a 500 must hit the APIStatusError fallback, not the rate-limit message.
+    original = status_error(anthropic.InternalServerError, 500)
+    fake_client(error=original)
+
+    with pytest.raises(AskError, match="returned an error") as exc_info:
+        ask("How long is the refund window?", "Refunds are accepted within 30 days.")
+
+    assert exc_info.value.__cause__ is original
+
+
+def test_first_text_block_is_selected_after_non_text_block(fake_client):
+    # Intent: a leading tool_use block must be skipped, not treated as the answer or as "no text".
+    response = SimpleNamespace(
+        stop_reason="end_turn",
+        content=[
+            SimpleNamespace(type="tool_use", id="t1", name="x", input={}),
+            SimpleNamespace(type="text", text="  The refund window is 30 days.  "),
+        ],
+    )
+    fake_client(response=response)
+
+    result = ask("How long is the refund window?", "Refunds are accepted within 30 days.")
+
+    assert result == "The refund window is 30 days."
+
+
+def test_request_parameters_sent_to_api(fake_client):
+    # Intent: pin the grounding prompt and limits so deleting "use only the context" fails a test.
+    fake = fake_client(response=make_response())
+
+    ask("How long is the refund window?", "Refunds are accepted within 30 days.")
+
+    call = fake.messages.calls[0]
+    assert call["model"] == "claude-sonnet-5-5"
+    assert call["max_tokens"] == 1024
+    assert "ONLY" in call["system"]
+    assert "context" in call["system"]
+    assert call["messages"][0]["role"] == "user"
+    assert "How long is the refund window?" in call["messages"][0]["content"]
+
+
+def test_first_of_multiple_text_blocks_is_returned(fake_client):
+    # Intent: with several text blocks the contract is "first wins"; one block can't distinguish [0] from [-1].
+    response = SimpleNamespace(
+        stop_reason="end_turn",
+        content=[
+            SimpleNamespace(type="text", text="first answer"),
+            SimpleNamespace(type="text", text="second answer"),
+        ],
+    )
+    fake_client(response=response)
+
+    assert ask("How long is the refund window?", "Refunds are accepted within 30 days.") == "first answer"

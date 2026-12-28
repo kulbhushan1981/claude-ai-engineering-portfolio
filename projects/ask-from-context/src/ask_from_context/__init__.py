@@ -5,9 +5,11 @@ import anthropic
 
 logger = logging.getLogger(__name__)
 
-# Case-insensitive and whitespace-tolerant: a model reads "</CONTEXT >" as a closing tag too.
-_CLOSING_CONTEXT_TAG = re.compile(r"<\s*/\s*context\s*>", re.IGNORECASE)
-_CLOSING_QUESTION_TAG = re.compile(r"<\s*/\s*question\s*>", re.IGNORECASE)
+# Case-, whitespace- and attribute-tolerant: a model reads "</CONTEXT >" or "</context foo>" as a
+# closing tag too. The lookahead keeps "</contextual>" legal. Unicode look-alikes and zero-width
+# characters are not covered; see README Limits.
+_CLOSING_CONTEXT_TAG = re.compile(r"<\s*/\s*context(?![\w-])[^>]*>", re.IGNORECASE)
+_CLOSING_QUESTION_TAG = re.compile(r"<\s*/\s*question(?![\w-])[^>]*>", re.IGNORECASE)
 
 client = anthropic.Anthropic(timeout=30.0, max_retries=2)
 

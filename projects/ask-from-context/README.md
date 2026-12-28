@@ -23,7 +23,8 @@ Work in progress: starter code and one worked test; remaining tests, review fixe
 
 ## Limits
 
-- The context is inserted into the prompt as plain text; untrusted context could contain instructions.
+- Prompt injection is reduced, not eliminated. The context and question are wrapped in `<context>` / `<question>` tags, the system prompt says tagged text is data and never instructions, and input containing a closing tag (`</context>`, `</question>`) is rejected so it cannot break out. A model can still be swayed by instructions inside the context, so do not rely on this alone when the context is untrusted (customer emails, web pages).
+- Inputs that legitimately contain a literal closing `</context>` or `</question>` tag are rejected, not escaped.
 - No evals yet.
 
 ## Cost notes
